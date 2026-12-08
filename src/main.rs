@@ -3,7 +3,6 @@
 mod adblock_engine;
 mod browser;
 mod lcu;
-mod overlay;
 mod settings;
 mod theme;
 
@@ -15,11 +14,9 @@ use std::time::{Duration, Instant};
 
 use adblock::Engine;
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke, Vec2,
-    ViewportCommand, ViewportId, pos2,
+    self, Color32, CornerRadius, Frame, Margin, Rect, RichText, Stroke, Vec2, ViewportCommand,
+    pos2,
 };
-use global_hotkey::hotkey::{Code, HotKey};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use raw_window_handle::HasWindowHandle;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -32,14 +29,13 @@ use windows::Win32::System::Threading::{
 
 use crate::browser::{BrowserManager, ParentWindowHandle};
 use crate::lcu::{LcuCommand, LcuService, LcuSnapshot};
-use crate::overlay::{DEFAULT_WIDGET_POS, OverlayState};
-use crate::settings::{AppSettings, BrowserTab, InGameHudMode, RIOT_REGIONS, ZOOM_PRESETS};
+use crate::settings::{AppSettings, BrowserTab, RIOT_REGIONS, ZOOM_PRESETS};
 use crate::theme::palette;
 
-const COMPACT_SIZE: [f32; 2] = [520.0, 760.0];
+const COMPACT_SIZE: [f32; 2] = [520.0, 680.0];
 const SIDEBAR_WIDTH: f32 = 510.0;
-const SINGLE_BROWSER_SIZE: [f32; 2] = [1380.0, 820.0];
-const SPLIT_BROWSER_SIZE: [f32; 2] = [1660.0, 860.0];
+const SINGLE_BROWSER_SIZE: [f32; 2] = [1380.0, 840.0];
+const SPLIT_BROWSER_SIZE: [f32; 2] = [1660.0, 880.0];
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -47,7 +43,7 @@ fn main() -> eframe::Result<()> {
             .with_title("Puerh · The Teahouse")
             .with_icon(Arc::new(theme::build_puerh_icon()))
             .with_inner_size(COMPACT_SIZE)
-            .with_min_inner_size([460.0, 520.0])
+            .with_min_inner_size([460.0, 500.0])
             .with_transparent(true),
         ..Default::default()
     };
@@ -188,7 +184,6 @@ enum AdblockStatus {
 
 struct PuerhApp {
     settings: AppSettings,
-    overlay: OverlayState,
     browser: BrowserManager,
     browser_desired: bool,
     custom_browser_override: Option<(String, Option<String>)>,
@@ -199,9 +194,6 @@ struct PuerhApp {
     adblock_rx: Option<Receiver<Result<Arc<Engine>, String>>>,
     parent_window: Option<ParentWindowHandle>,
     tokio_rt: Option<tokio::runtime::Runtime>,
-    _hotkey_manager: Option<GlobalHotKeyManager>,
-    f8_toggle_rx: Receiver<()>,
-    hotkey_error: Option<String>,
 }
 
 impl PuerhApp {
@@ -209,11 +201,6 @@ impl PuerhApp {
         theme::apply_puerh_theme(&cc.egui_ctx);
 
         let settings = settings::load_settings();
-        let overlay = OverlayState::from_saved(
-            settings.overlay_visible,
-            Pos2::new(settings.widget_x, settings.widget_y),
-            settings.ingame_hud_mode,
-        );
 
         let parent_window = cc
             .window_handle()
@@ -233,38 +220,6 @@ impl PuerhApp {
             settings.auto_accept_enabled,
         );
 
-        let (tx, rx) = mpsc::channel();
-        let mut hotkey_error = None;
-
-        let hotkey_manager = match GlobalHotKeyManager::new() {
-            Ok(manager) => {
-                let f8_hotkey = HotKey::new(None, Code::F8);
-                let f8_id = f8_hotkey.id();
-
-                if let Err(err) = manager.register(f8_hotkey) {
-                    hotkey_error = Some(format!("Could not register F8 hotkey: {err}"));
-                    None
-                } else {
-                    let egui_ctx = cc.egui_ctx.clone();
-                    let overlay_id = ViewportId::from_hash_of("puerh_overlay_viewport");
-
-                    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-                        if event.id == f8_id && event.state == HotKeyState::Pressed {
-                            let _ = tx.send(());
-                            egui_ctx.request_repaint();
-                            egui_ctx.request_repaint_of(overlay_id);
-                        }
-                    }));
-
-                    Some(manager)
-                }
-            }
-            Err(err) => {
-                hotkey_error = Some(format!("Hotkey system unavailable: {err}"));
-                None
-            }
-        };
-
         let initial_status = if adblock_engine::engine_cache_path().exists() {
             AdblockStatus::Ready("Cached engine.dat ready (~5 ms load)".to_string())
         } else {
@@ -273,7 +228,6 @@ impl PuerhApp {
 
         Self {
             settings,
-            overlay,
             browser: BrowserManager::new(),
             browser_desired: false,
             custom_browser_override: None,
@@ -284,17 +238,10 @@ impl PuerhApp {
             adblock_rx: None,
             parent_window,
             tokio_rt,
-            _hotkey_manager: hotkey_manager,
-            f8_toggle_rx: rx,
-            hotkey_error,
         }
     }
 
-    fn save_current_settings(&mut self) {
-        self.settings.overlay_visible = self.overlay.visible;
-        self.settings.widget_x = self.overlay.widget_pos.x;
-        self.settings.widget_y = self.overlay.widget_pos.y;
-        self.settings.ingame_hud_mode = self.overlay.ingame_hud_mode;
+    fn save_current_settings(&self) {
         settings::save_settings(&self.settings);
     }
 
@@ -514,7 +461,7 @@ impl PuerhApp {
 
         let sub_resp = ui.horizontal(|ui| {
             ui.label(
-                RichText::new("League of Legends Companion & Overlay")
+                RichText::new("League of Legends Rune & Scouting Companion")
                     .color(palette::TEXT_MUTED)
                     .size(14.5),
             );
@@ -531,7 +478,7 @@ impl PuerhApp {
         theme::draw_gongfu_divider(ui);
         ui.add_space(6.0);
 
-        // Card 1: Champ Select Scouting, Auto-Runes & Live Match Telemetry
+        // Card 1: Champ Select Scouting & Auto-Runes
         let lcu_badge = if lcu_snap.connected {
             (lcu_snap.gameflow_phase.as_str(), palette::ACCENT_JADE)
         } else {
@@ -540,7 +487,7 @@ impl PuerhApp {
         theme::draw_collapsible_tea_card(
             ui,
             "card_companion_settings",
-            "LCU Automation & Live Telemetry",
+            "Champ Select & Auto-Runes",
             Some(lcu_badge),
             true,
             |ui| {
@@ -604,19 +551,10 @@ impl PuerhApp {
                     if ui.button(demo_label).clicked() {
                         self.lcu.send(LcuCommand::ToggleDemoMode);
                     }
-
-                    let live_demo_label = if lcu_snap.demo_ingame {
-                        "Stop Live Demo"
-                    } else {
-                        "Preview Live Game HUD"
-                    };
-                    if ui.button(live_demo_label).clicked() {
-                        self.lcu.send(LcuCommand::ToggleDemoInGame);
-                    }
                 });
 
                 ui.add_space(6.0);
-                let status_col = if lcu_snap.imported_runes.is_some() || lcu_snap.live_game.is_some() {
+                let status_col = if lcu_snap.imported_runes.is_some() {
                     palette::ACCENT_JADE
                 } else {
                     palette::TEXT_MUTED
@@ -873,120 +811,7 @@ impl PuerhApp {
         theme::draw_gongfu_divider(ui);
         ui.add_space(6.0);
 
-        // Card 3: Overlay HUD Controls (Collapsible)
-        let hud_badge = if self.overlay.edit_mode {
-            ("UNLOCKED", palette::ACCENT_GOLD)
-        } else {
-            ("LOCKED", palette::ACCENT_JADE)
-        };
-        theme::draw_collapsible_tea_card(
-            ui,
-            "card_overlay_hud",
-            "Overlay HUD Controls",
-            Some(hud_badge),
-            true,
-            |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.overlay.visible,
-                        RichText::new("Show Overlay HUD")
-                            .color(palette::TEXT_PRIMARY)
-                            .size(15.5),
-                    )
-                    .changed()
-                {
-                    settings_dirty = true;
-                }
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("In-Game HUD:")
-                            .color(palette::TEXT_MUTED)
-                            .size(15.0),
-                    );
-                    egui::ComboBox::from_id_salt("puerh_ingame_hud_mode")
-                        .selected_text(self.overlay.ingame_hud_mode.label())
-                        .width(160.0)
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                InGameHudMode::Full,
-                                InGameHudMode::Compact,
-                                InGameHudMode::Hidden,
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.overlay.ingame_hud_mode,
-                                        mode,
-                                        mode.label(),
-                                    )
-                                    .changed()
-                                {
-                                    settings_dirty = true;
-                                }
-                            }
-                        });
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Layout Mode:")
-                            .color(palette::TEXT_MUTED)
-                            .size(15.0),
-                    );
-                    let (label, color) = if self.overlay.edit_mode {
-                        ("UNLOCKED", palette::ACCENT_GOLD)
-                    } else {
-                        ("LOCKED", palette::ACCENT_JADE)
-                    };
-                    ui.label(RichText::new(label).color(color).strong().size(15.0));
-                });
-
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    let btn_text = if self.overlay.edit_mode {
-                        "Lock (F8)"
-                    } else {
-                        "Edit Layout (F8)"
-                    };
-                    if ui.button(btn_text).clicked() {
-                        self.overlay.edit_mode = !self.overlay.edit_mode;
-                        if !self.overlay.edit_mode {
-                            settings_dirty = true;
-                        }
-                    }
-
-                    if ui.button("Reset Positions").clicked() {
-                        self.overlay.widget_pos = DEFAULT_WIDGET_POS;
-                        self.overlay.reset_pos_requested = true;
-                        settings_dirty = true;
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Saved Position: ({:.0}, {:.0})",
-                        self.overlay.widget_pos.x, self.overlay.widget_pos.y
-                    ))
-                    .color(palette::TEXT_MUTED)
-                    .size(14.5),
-                );
-
-                if let Some(err) = &self.hotkey_error {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(err).color(palette::ACCENT_GOLD).size(14.0));
-                }
-            },
-        );
-
-        ui.add_space(6.0);
-        theme::draw_gongfu_divider(ui);
-        ui.add_space(6.0);
-
-        // Card 4: Kill-Switchable Split-Screen Ad-Blocked Browser (Collapsible)
+        // Card 3: Kill-Switchable Split-Screen Ad-Blocked Browser (Collapsible)
         let browser_badge = if self.browser_desired {
             if self.settings.browser_split_screen {
                 ("ON · SPLIT", palette::ACCENT_JADE)
@@ -1172,14 +997,6 @@ impl eframe::App for PuerhApp {
 
         let lcu_snap = self.lcu.snapshot();
         self.sync_champ_select_to_browser(&lcu_snap);
-        self.overlay.lcu = lcu_snap.clone();
-
-        while self.f8_toggle_rx.try_recv().is_ok() {
-            self.overlay.edit_mode = !self.overlay.edit_mode;
-            if !self.overlay.edit_mode {
-                self.save_current_settings();
-            }
-        }
 
         self.poll_adblock_download(&ctx);
 
@@ -1372,10 +1189,6 @@ impl eframe::App for PuerhApp {
                         self.render_sidebar_controls(ui, &ctx, &lcu_snap);
                     });
                 });
-        }
-
-        if overlay::show_overlay_viewport(&ctx, &mut self.overlay) {
-            self.save_current_settings();
         }
     }
 }

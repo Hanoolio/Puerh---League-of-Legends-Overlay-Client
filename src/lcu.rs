@@ -18,7 +18,6 @@ pub enum LcuCommand {
     },
     TriggerRuneImportNow,
     ToggleDemoMode,
-    ToggleDemoInGame,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,48 +74,6 @@ pub struct ImportedRunePage {
     pub source_label: String,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ObjectiveTimer {
-    pub label: String,
-    pub status: String,
-    pub is_alive: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct LivePlayerRow {
-    pub champion_name: String,
-    pub position: String,
-    pub level: i64,
-    pub kills: i64,
-    pub deaths: i64,
-    pub assists: i64,
-    pub cs: i64,
-    pub item_count: usize,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct LiveGameStats {
-    pub game_time_secs: f64,
-    pub game_mode: String,
-    pub my_champion: String,
-    pub my_level: i64,
-    pub my_kills: i64,
-    pub my_deaths: i64,
-    pub my_assists: i64,
-    pub my_cs: i64,
-    pub my_cs_per_min: f64,
-    pub current_gold: i64,
-    pub objectives: Vec<ObjectiveTimer>,
-    pub enemies: Vec<LivePlayerRow>,
-}
-
-impl LiveGameStats {
-    pub fn formatted_clock(&self) -> String {
-        let total = self.game_time_secs.max(0.0) as u64;
-        format!("{:02}:{:02}", total / 60, total % 60)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct LcuSnapshot {
     pub connected: bool,
@@ -131,8 +88,6 @@ pub struct LcuSnapshot {
     pub imported_runes: Option<ImportedRunePage>,
     pub rune_status: String,
     pub demo_mode: bool,
-    pub demo_ingame: bool,
-    pub live_game: Option<LiveGameStats>,
 }
 
 impl Default for LcuSnapshot {
@@ -150,8 +105,6 @@ impl Default for LcuSnapshot {
             imported_runes: None,
             rune_status: "Waiting for League Client...".to_string(),
             demo_mode: false,
-            demo_ingame: false,
-            live_game: None,
         }
     }
 }
@@ -159,15 +112,6 @@ impl Default for LcuSnapshot {
 impl LcuSnapshot {
     pub fn is_in_champ_select(&self) -> bool {
         self.demo_mode || self.gameflow_phase == "ChampSelect"
-    }
-
-    pub fn is_in_game(&self) -> bool {
-        self.demo_ingame
-            || (self.live_game.is_some()
-                && matches!(
-                    self.gameflow_phase.as_str(),
-                    "InProgress" | "Reconnect" | "WaitingForStats"
-                ))
     }
 
     pub fn team_multisearch_url(&self, region: &str) -> Option<String> {
@@ -327,24 +271,16 @@ async fn lcu_worker_loop(
         .build()
         .unwrap_or_default();
 
-    let live_client = Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_millis(850))
-        .build()
-        .unwrap_or_default();
-
     let ddragon = load_or_fetch_ddragon(&http_client).await;
 
     let mut active_auth: Option<(u16, String, Client)> = None;
     let mut last_imported_champ: i64 = 0;
     let mut manual_import_requested = false;
     let mut demo_mode = false;
-    let mut demo_ingame = false;
     let mut accepted_this_ready_check = false;
     let mut summoner_cache: HashMap<i64, (String, String)> = HashMap::new();
 
-    let overlay_id = egui::ViewportId::from_hash_of("puerh_overlay_viewport");
-    let mut ticker = tokio::time::interval(Duration::from_millis(1200));
+    let mut ticker = tokio::time::interval(Duration::from_millis(350));
 
     loop {
         tokio::select! {
@@ -366,7 +302,6 @@ async fn lcu_worker_loop(
                     LcuCommand::ToggleDemoMode => {
                         demo_mode = !demo_mode;
                         if demo_mode {
-                            demo_ingame = false;
                             let mut demo = build_demo_snapshot();
                             if manual_import_requested {
                                 manual_import_requested = false;
@@ -382,21 +317,6 @@ async fn lcu_worker_loop(
                             *guard = LcuSnapshot::default();
                         }
                         ctx.request_repaint();
-                        ctx.request_repaint_of(overlay_id);
-                    }
-                    LcuCommand::ToggleDemoInGame => {
-                        demo_ingame = !demo_ingame;
-                        if demo_ingame {
-                            demo_mode = false;
-                            let demo = build_demo_ingame_snapshot();
-                            if let Ok(mut guard) = shared.lock() {
-                                *guard = demo;
-                            }
-                        } else if let Ok(mut guard) = shared.lock() {
-                            *guard = LcuSnapshot::default();
-                        }
-                        ctx.request_repaint();
-                        ctx.request_repaint_of(overlay_id);
                     }
                 }
             }
@@ -411,21 +331,7 @@ async fn lcu_worker_loop(
                             guard.rune_status = format!("Fetched live Aatrox runes ({}).", build.source_label);
                         }
                         ctx.request_repaint();
-                        ctx.request_repaint_of(overlay_id);
                     }
-                    continue;
-                }
-
-                if demo_ingame {
-                    if let Ok(mut guard) = shared.lock()
-                        && let Some(live) = &mut guard.live_game
-                    {
-                        live.game_time_secs += 1.2;
-                        let mins = (live.game_time_secs / 60.0).max(0.1);
-                        live.my_cs_per_min = live.my_cs as f64 / mins;
-                    }
-                    ctx.request_repaint();
-                    ctx.request_repaint_of(overlay_id);
                     continue;
                 }
 
@@ -438,7 +344,6 @@ async fn lcu_worker_loop(
                     {
                         *guard = LcuSnapshot::default();
                         ctx.request_repaint();
-                        ctx.request_repaint_of(overlay_id);
                     }
                     continue;
                 };
@@ -470,12 +375,10 @@ async fn lcu_worker_loop(
                             *guard = LcuSnapshot::default();
                         }
                         ctx.request_repaint();
-                        ctx.request_repaint_of(overlay_id);
                         continue;
                     }
                 };
 
-                // Opt-in Auto-Accept ReadyCheck
                 if phase == "ReadyCheck" {
                     if auto_accept_enabled && !accepted_this_ready_check {
                         let accept_url = format!("{base_url}/lol-matchmaking/v1/ready-check/accept");
@@ -512,7 +415,6 @@ async fn lcu_worker_loop(
                 }
 
                 if phase == "ChampSelect" && scouting_enabled {
-                    next_snap.live_game = None;
                     if let Ok(session) = lcu_get_json(&lcu_client, &base_url, "/lol-champ-select/v1/session").await {
                         let local_cell_id = session
                             .get("localPlayerCellId")
@@ -672,21 +574,16 @@ async fn lcu_worker_loop(
                         next_snap.rune_status =
                             "In Champ Select — hover or lock a champion to auto-import runes.".to_string();
                     }
-                } else if matches!(phase.as_str(), "InProgress" | "Reconnect") {
-                    last_imported_champ = 0;
-                    if let Some(live) = poll_live_client_data(&live_client).await {
-                        next_snap.live_game = Some(live);
-                    }
-                    next_snap.rune_status = "Match in progress — Live Client Data active.".to_string();
                 } else {
                     last_imported_champ = 0;
-                    next_snap.live_game = None;
                     if phase == "ReadyCheck" {
                         next_snap.rune_status = if auto_accept_enabled {
                             "Queue popped — Auto-Accepted Ready Check!".to_string()
                         } else {
                             "Queue popped — Ready Check active.".to_string()
                         };
+                    } else if matches!(phase.as_str(), "InProgress" | "Reconnect") {
+                        next_snap.rune_status = "Match in progress — LCU standing by.".to_string();
                     } else if next_snap.imported_runes.is_none() {
                         next_snap.rune_status =
                             format!("Connected ({phase}) — waiting for Champ Select.");
@@ -697,7 +594,6 @@ async fn lcu_worker_loop(
                     *guard = next_snap;
                 }
                 ctx.request_repaint();
-                ctx.request_repaint_of(overlay_id);
             }
         }
     }
@@ -710,318 +606,6 @@ async fn lcu_get_json(client: &Client, base_url: &str, path: &str) -> Result<Val
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.json::<Value>().await.map_err(|e| e.to_string())
-}
-
-async fn poll_live_client_data(client: &Client) -> Option<LiveGameStats> {
-    let resp = client
-        .get("https://127.0.0.1:2999/liveclientdata/allgamedata")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let root = resp.json::<Value>().await.ok()?;
-
-    let active_player = root.get("activePlayer")?;
-    let active_riot_id = active_player
-        .get("riotId")
-        .and_then(|v| v.as_str())
-        .or_else(|| active_player.get("summonerName").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string();
-    let current_gold = active_player
-        .get("currentGold")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0)
-        .round() as i64;
-
-    let game_data = root.get("gameData")?;
-    let game_time_secs = game_data
-        .get("gameTime")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let game_mode = game_data
-        .get("gameMode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("CLASSIC")
-        .to_string();
-
-    let all_players = root.get("allPlayers").and_then(|v| v.as_array())?;
-
-    let mut my_team = String::from("ORDER");
-    let mut my_champion = String::new();
-    let mut my_level = 1;
-    let mut my_kills = 0;
-    let mut my_deaths = 0;
-    let mut my_assists = 0;
-    let mut my_cs = 0;
-
-    for p in all_players {
-        let p_id = p
-            .get("riotId")
-            .and_then(|v| v.as_str())
-            .or_else(|| p.get("summonerName").and_then(|v| v.as_str()))
-            .unwrap_or("");
-        if !active_riot_id.is_empty() && p_id == active_riot_id {
-            my_team = p
-                .get("team")
-                .and_then(|v| v.as_str())
-                .unwrap_or("ORDER")
-                .to_string();
-            my_champion = p
-                .get("championName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            my_level = p.get("level").and_then(|v| v.as_i64()).unwrap_or(1);
-            if let Some(scores) = p.get("scores") {
-                my_kills = scores.get("kills").and_then(|v| v.as_i64()).unwrap_or(0);
-                my_deaths = scores.get("deaths").and_then(|v| v.as_i64()).unwrap_or(0);
-                my_assists = scores.get("assists").and_then(|v| v.as_i64()).unwrap_or(0);
-                my_cs = scores
-                    .get("creepScore")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-            }
-            break;
-        }
-    }
-
-    let mut enemies = Vec::new();
-    for p in all_players {
-        let team = p.get("team").and_then(|v| v.as_str()).unwrap_or("");
-        if team != my_team {
-            let champ = p
-                .get("championName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Enemy")
-                .to_string();
-            let pos = normalize_role(p.get("position").and_then(|v| v.as_str()).unwrap_or(""));
-            let level = p.get("level").and_then(|v| v.as_i64()).unwrap_or(1);
-            let scores = p.get("scores");
-            let kills = scores
-                .and_then(|s| s.get("kills"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let deaths = scores
-                .and_then(|s| s.get("deaths"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let assists = scores
-                .and_then(|s| s.get("assists"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let cs = scores
-                .and_then(|s| s.get("creepScore"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let item_count = p
-                .get("items")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|it| {
-                            let id = it.get("itemID").and_then(|v| v.as_i64()).unwrap_or(0);
-                            id > 0 && !matches!(id, 3340 | 3363 | 3364)
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
-
-            enemies.push(LivePlayerRow {
-                champion_name: champ,
-                position: pos,
-                level,
-                kills,
-                deaths,
-                assists,
-                cs,
-                item_count,
-            });
-        }
-    }
-
-    let events = root
-        .get("events")
-        .and_then(|e| e.get("Events"))
-        .and_then(|v| v.as_array());
-    let objectives = compute_sr_objectives(game_time_secs, events);
-
-    let mins = (game_time_secs / 60.0).max(0.1);
-    let my_cs_per_min = if game_time_secs < 60.0 {
-        0.0
-    } else {
-        my_cs as f64 / mins
-    };
-
-    Some(LiveGameStats {
-        game_time_secs,
-        game_mode,
-        my_champion,
-        my_level,
-        my_kills,
-        my_deaths,
-        my_assists,
-        my_cs,
-        my_cs_per_min,
-        current_gold,
-        objectives,
-        enemies,
-    })
-}
-
-fn compute_sr_objectives(game_time: f64, events: Option<&Vec<Value>>) -> Vec<ObjectiveTimer> {
-    let mut last_drake_kill: Option<f64> = None;
-    let mut drake_kills = 0usize;
-    let mut horde_kills = 0usize;
-    let mut herald_killed = false;
-    let mut last_baron_kill: Option<f64> = None;
-
-    if let Some(ev_list) = events {
-        for ev in ev_list {
-            let name = ev.get("EventName").and_then(|v| v.as_str()).unwrap_or("");
-            let time = ev.get("EventTime").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            match name {
-                "DragonKill" => {
-                    drake_kills += 1;
-                    last_drake_kill = Some(time);
-                }
-                "HordeKill" => {
-                    horde_kills += 1;
-                }
-                "HeraldKill" => {
-                    herald_killed = true;
-                }
-                "BaronKill" => {
-                    last_baron_kill = Some(time);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Dragon timer (5:00 initial, 5:00 respawn, 6:00 Elder after 4+ drakes)
-    let drake = if let Some(kill_t) = last_drake_kill {
-        let respawn_len = if drake_kills >= 4 { 360.0 } else { 300.0 };
-        let next_t = kill_t + respawn_len;
-        if game_time < next_t {
-            ObjectiveTimer {
-                label: "Drake".to_string(),
-                status: format_countdown(next_t - game_time),
-                is_alive: false,
-            }
-        } else {
-            ObjectiveTimer {
-                label: "Drake".to_string(),
-                status: "ALIVE".to_string(),
-                is_alive: true,
-            }
-        }
-    } else if game_time < 300.0 {
-        ObjectiveTimer {
-            label: "Drake".to_string(),
-            status: format_countdown(300.0 - game_time),
-            is_alive: false,
-        }
-    } else {
-        ObjectiveTimer {
-            label: "Drake".to_string(),
-            status: "ALIVE".to_string(),
-            is_alive: true,
-        }
-    };
-
-    // Voidgrubs (6:00 spawn, despawns at 13:45)
-    let grubs = if horde_kills >= 3 {
-        ObjectiveTimer {
-            label: "Grubs".to_string(),
-            status: "DONE".to_string(),
-            is_alive: false,
-        }
-    } else if game_time < 360.0 {
-        ObjectiveTimer {
-            label: "Grubs".to_string(),
-            status: format_countdown(360.0 - game_time),
-            is_alive: false,
-        }
-    } else if game_time < 825.0 {
-        ObjectiveTimer {
-            label: "Grubs".to_string(),
-            status: "ALIVE".to_string(),
-            is_alive: true,
-        }
-    } else {
-        ObjectiveTimer {
-            label: "Grubs".to_string(),
-            status: "GONE".to_string(),
-            is_alive: false,
-        }
-    };
-
-    // Rift Herald (14:00 spawn, despawns at 19:45)
-    let herald = if herald_killed {
-        ObjectiveTimer {
-            label: "Herald".to_string(),
-            status: "SLAIN".to_string(),
-            is_alive: false,
-        }
-    } else if game_time < 840.0 {
-        ObjectiveTimer {
-            label: "Herald".to_string(),
-            status: format_countdown(840.0 - game_time),
-            is_alive: false,
-        }
-    } else if game_time < 1185.0 {
-        ObjectiveTimer {
-            label: "Herald".to_string(),
-            status: "ALIVE".to_string(),
-            is_alive: true,
-        }
-    } else {
-        ObjectiveTimer {
-            label: "Herald".to_string(),
-            status: "GONE".to_string(),
-            is_alive: false,
-        }
-    };
-
-    // Baron Nashor (20:00 initial, 6:00 respawn)
-    let baron = if let Some(kill_t) = last_baron_kill {
-        let next_t = kill_t + 360.0;
-        if game_time < next_t {
-            ObjectiveTimer {
-                label: "Baron".to_string(),
-                status: format_countdown(next_t - game_time),
-                is_alive: false,
-            }
-        } else {
-            ObjectiveTimer {
-                label: "Baron".to_string(),
-                status: "ALIVE".to_string(),
-                is_alive: true,
-            }
-        }
-    } else if game_time < 1200.0 {
-        ObjectiveTimer {
-            label: "Baron".to_string(),
-            status: format_countdown(1200.0 - game_time),
-            is_alive: false,
-        }
-    } else {
-        ObjectiveTimer {
-            label: "Baron".to_string(),
-            status: "ALIVE".to_string(),
-            is_alive: true,
-        }
-    };
-
-    vec![drake, grubs, herald, baron]
-}
-
-fn format_countdown(secs: f64) -> String {
-    let total = secs.max(0.0).ceil() as u64;
-    format!("{}:{:02}", total / 60, total % 60)
 }
 
 fn resolve_champion(champ_id: i64, ddragon: &DDragonCache) -> (String, String) {
@@ -1628,111 +1212,6 @@ fn build_demo_snapshot() -> LcuSnapshot {
         }),
         rune_status: "Demo Champ Select active.".to_string(),
         demo_mode: true,
-        demo_ingame: false,
-        live_game: None,
-    }
-}
-
-fn build_demo_ingame_snapshot() -> LcuSnapshot {
-    let live = LiveGameStats {
-        game_time_secs: 862.0, // 14:22
-        game_mode: "CLASSIC".to_string(),
-        my_champion: "Aatrox".to_string(),
-        my_level: 11,
-        my_kills: 3,
-        my_deaths: 1,
-        my_assists: 4,
-        my_cs: 124,
-        my_cs_per_min: 124.0 / (862.0 / 60.0),
-        current_gold: 1640,
-        objectives: vec![
-            ObjectiveTimer {
-                label: "Drake".to_string(),
-                status: "1:48".to_string(),
-                is_alive: false,
-            },
-            ObjectiveTimer {
-                label: "Grubs".to_string(),
-                status: "DONE".to_string(),
-                is_alive: false,
-            },
-            ObjectiveTimer {
-                label: "Herald".to_string(),
-                status: "ALIVE".to_string(),
-                is_alive: true,
-            },
-            ObjectiveTimer {
-                label: "Baron".to_string(),
-                status: "5:38".to_string(),
-                is_alive: false,
-            },
-        ],
-        enemies: vec![
-            LivePlayerRow {
-                champion_name: "Jax".to_string(),
-                position: "TOP".to_string(),
-                level: 10,
-                kills: 1,
-                deaths: 3,
-                assists: 1,
-                cs: 108,
-                item_count: 3,
-            },
-            LivePlayerRow {
-                champion_name: "Vi".to_string(),
-                position: "JNG".to_string(),
-                level: 9,
-                kills: 2,
-                deaths: 2,
-                assists: 3,
-                cs: 86,
-                item_count: 3,
-            },
-            LivePlayerRow {
-                champion_name: "Syndra".to_string(),
-                position: "MID".to_string(),
-                level: 11,
-                kills: 4,
-                deaths: 1,
-                assists: 2,
-                cs: 131,
-                item_count: 4,
-            },
-            LivePlayerRow {
-                champion_name: "Jinx".to_string(),
-                position: "BOT".to_string(),
-                level: 9,
-                kills: 2,
-                deaths: 2,
-                assists: 4,
-                cs: 119,
-                item_count: 3,
-            },
-            LivePlayerRow {
-                champion_name: "Nautilus".to_string(),
-                position: "SUP".to_string(),
-                level: 7,
-                kills: 0,
-                deaths: 4,
-                assists: 5,
-                cs: 21,
-                item_count: 2,
-            },
-        ],
-    };
-
-    LcuSnapshot {
-        connected: true,
-        gameflow_phase: "InProgress (Demo)".to_string(),
-        current_summoner: "Harbor#fih".to_string(),
-        local_champion_id: 266,
-        local_champion_key: "Aatrox".to_string(),
-        local_champion_name: "Aatrox".to_string(),
-        local_role: "TOP".to_string(),
-        rune_status: "Demo Live Game Telemetry active.".to_string(),
-        demo_ingame: true,
-        live_game: Some(live),
-        ..Default::default()
     }
 }
 

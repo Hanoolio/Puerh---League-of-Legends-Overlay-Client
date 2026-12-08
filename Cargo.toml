@@ -33,6 +33,7 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "
 webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
